@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ilha Banana</title>
+<link href="https://fonts.googleapis.com/css2?family=Chewy&family=Fredoka:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#d9f0e6;--card:#fff;--ink:#3b2416;--line:#3b2416;--sun:#ffd23f;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#0d2b30;--card:#17424a;--ink:#f6ecd4;--line:#071619}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#0d2b30;--card:#17424a;--ink:#f6ecd4;--line:#071619}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px Fredoka,system-ui,sans-serif}
+main{width:min(100%,600px);margin:auto;padding:10px}
+header{display:flex;justify-content:space-between;align-items:center}
+h1{font:30px Chewy,cursive;margin:0}
+canvas{display:block;width:100%;border:3px solid var(--line);border-radius:18px;touch-action:none;margin:6px 0}
+.row{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+button,input{font:inherit;color:var(--ink);background:var(--card);border:2px solid var(--line);border-radius:12px;padding:8px 12px}
+button{cursor:pointer;box-shadow:0 3px 0 var(--line)}
+button:active{transform:translateY(3px);box-shadow:none}
+button.on{background:var(--sun);color:#3b2416}
+input{flex:1;min-width:0}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Ilha Banana</h1><strong id="money"></strong></header>
+<div class="row" id="lobby"><button id="create">Criar sala</button><input id="code" maxlength="5" placeholder="Código" aria-label="Código da sala"><button id="join">Entrar</button></div>
+<button id="exit" hidden>Sair da sala</button>
+<small id="online" role="status"></small>
+<canvas id="c" aria-label="Mapa do jogo. Toque ou use as setas para andar."></canvas>
+<div class="row"><input id="msg" maxlength="60" placeholder="Diga algo…" aria-label="Mensagem"><button id="send">Falar</button></div>
+<div class="row" id="emotes"></div>
+<div class="row" id="rooms"></div>
+<div id="extra"></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $=id=>document.getElementById(id),C=$('c'),g=C.getContext('2d'),dpr=Math.min(devicePixelRatio||1,2);
+C.width=C.height=600*dpr;g.scale(dpr,dpr);
+let me={name:'Você',fur:'#8b5a2b',hat:'',owned:[''],bananas:0};
+try{Object.assign(me,JSON.parse(localStorage.getItem('ilha')||'{}'))}catch(e){}
+const save=()=>{try{localStorage.setItem('ilha',JSON.stringify(me))}catch(e){}};
+if(me.name=='Você'){me.name='Macaco'+(100+Math.random()*900|0);save()}
+const FURS=['#8b5a2b','#4a3227','#d98a3d','#8d8d99','#e8d3a8','#b8577a'];
+const HATS={'':['Sem chapéu',0],palha:['Palha',20],flor:['Flor',30],bone:['Boné',45],coroa:['Coroa',120]};
+const ROOMS={praca:'Praça',praia:'Praia',loja:'Cabana',mata:'Floresta'};
+const npc=(name,room,fur,hat,lines)=>({name,room,fur,hat,lines,x:100+Math.random()*400,y:340+Math.random()*190,say:'',until:0,act:'',actEnd:0});
+const NPCS=[
+npc('Tico','praca','#d98a3d','bone',['Bora pegar bananas na Floresta?','Oi! Você é novo na ilha?','Adorei seu pelo!']),
+npc('Nina','praca','#8d8d99','flor',['A Cabana tem chapéus lindos.','Dança comigo!','Que dia bonito!']),
+npc('Bento','praia','#4a3227','palha',['A água está ótima!','Já viu um coco cair? Dói.','Relaxa e curte a praia.']),
+npc('Juju','loja','#b8577a','coroa',['A coroa custa 120 bananas.','Experimente um chapéu!','Bem-vindo à Cabana!']),
+npc('Zeca','mata','#e8d3a8','',['Banana dourada vale 5!','Cuidado com os cocos!'])];
+let room='praca',p={x:300,y:430,tx:300,ty:430,say:'',until:0,act:'',actEnd:0},keys={},game=null,now=0,last=0,net=null,others=new Map(),sent='',sentAt=0;
+const here=()=>[...others.values()].filter(o=>o.room==room);
+
+function oval(x,y,rx,ry,c){g.fillStyle=c;g.beginPath();g.ellipse(x,y,rx,ry,0,0,7);g.fill()}
+function box(x,y,w,h,c){g.fillStyle=c;g.fillRect(x,y,w,h)}
+function tri(a,c){g.fillStyle=c;g.beginPath();a.forEach((q,i)=>i?g.lineTo(...q):g.moveTo(...q));g.fill()}
+function txt(s,x,y,size=16,c='#3b2416'){g.font=`600 ${size}px Fredoka,sans-serif`;g.textAlign='center';g.fillStyle=c;g.fillText(s,x,y)}
+function limb(a,b,c,d,e,f,col,w){g.strokeStyle=col;g.lineWidth=w;g.lineCap='round';g.beginPath();g.moveTo(a,b);g.quadraticCurveTo(c,d,e,f);g.stroke()}
+
+function monkey(m,who,walking){
+const s=.75+(m.y-300)/650,act=m.actEnd>now?m.act:'',f=who.fur,face='#f6cf9f';
+g.save();g.translate(m.x,m.y);g.scale(s,s);
+oval(0,2,34,9,'#0003');
+if(act=='dance'){g.translate(0,-Math.abs(Math.sin(now/150))*14);g.rotate(Math.sin(now/150)*.2)}
+else if(walking)g.translate(0,-Math.abs(Math.sin(now/90))*5);
+limb(18,-22,62,-5,48,-48,f,8);
+oval(-13,-4,13,7,face);oval(13,-4,13,7,face);
+oval(0,-32,25,29,f);oval(0,-28,16,19,face);
+const w=act=='wave'?Math.sin(now/90)*10:0;
+limb(-20,-45,-36,-30,-28,-16,f,10);
+if(act=='wave')limb(20,-45,44,-50,38+w,-82,f,10);
+else if(act=='eat'){limb(20,-45,36,-30,8,-48,f,10)}
+else limb(20,-45,36,-30,28,-16,f,10);
+for(const k of[-1,1]){oval(29*k,-78,13,14,f);oval(29*k,-78,8,9,face)}
+oval(0,-77,31,29,f);
+oval(-10,-82,12,13,face);oval(10,-82,12,13,face);oval(0,-67,22,15,face);
+oval(-9,-82,4,5,'#24140c');oval(9,-82,4,5,'#24140c');oval(-8,-84,1.5,1.5,'#fff');oval(10,-84,1.5,1.5,'#fff');
+limb(-9,-64,0,-55,9,-64,'#6b3a22',2.5);
+if(act=='eat'){limb(-8,-58,6,-42,24,-60,'#ffd23f',9)}
+const h=who.hat;
+if(h=='palha'){oval(0,-102,38,9,'#e5b94e');oval(0,-108,21,12,'#f0cc6a');box(-20,-108,40,5,'#c94f3d')}
+if(h=='flor'){for(let i=0;i<5;i++)oval(22+Math.cos(i*1.26)*8,-100+Math.sin(i*1.26)*8,7,7,'#ff6b8b');oval(22,-100,5,5,'#ffd23f')}
+if(h=='bone'){oval(0,-102,24,13,'#2b7de0');oval(19,-99,20,5,'#1b5aa8')}
+if(h=='coroa'){tri([[-20,-98],[-23,-126],[-10,-112],[0,-130],[10,-112],[23,-126],[20,-98]],'#ffc400');oval(0,-106,4,4,'#e0334c')}
+g.restore();
+g.font='600 14px Fredoka,sans-serif';const tw=g.measureText(who.name).width+12;box(m.x-tw/2,m.y+9,tw,18,'#0007');
+txt(who.name,m.x,m.y+22,14,m.real?'#ffd23f':'#fff');
+}
+function bubble(m){
+if(m.until<now)return;
+const lines=m.say.match(/.{1,22}(\s|$)|\S+?(\s|$)/g)||[m.say],s=.75+(m.y-300)/650;
+g.font='600 15px Fredoka,sans-serif';
+const w=Math.max(...lines.map(l=>g.measureText(l).width))+22,h=lines.length*18+12,x=Math.max(w/2+4,Math.min(596-w/2,m.x)),y=m.y-135*s-h;
+g.fillStyle='#fff';g.beginPath();g.roundRect?g.roundRect(x-w/2,y,w,h,12):g.rect(x-w/2,y,w,h);g.fill();
+tri([[m.x-7,y+h-1],[m.x+7,y+h-1],[m.x,y+h+9]],'#fff');
+lines.forEach((l,i)=>txt(l.trim(),x,y+21+i*18,15));
+}
+function palm(x,y){
+limb(x,y,x+22,y-80,x+5,y-160,'#8a5a30',18);
+for(const[a,b]of[[-85,20],[-65,-35],[0,-55],[70,-30],[85,25]])limb(x+5,y-160,x+5+a*.6,y-190+b*.5,x+5+a,y-160+b,'#2f8a46',17);
+oval(x-5,y-152,10,10,'#6b4020');oval(x+15,y-150,10,10,'#6b4020');
+}
+function hut(x,y,label,roof){
+box(x-70,y-85,140,85,'#c58a4a');box(x-18,y-52,36,52,'#4a2b18');
+tri([[x-95,y-80],[x,y-165],[x+95,y-80]],roof);box(x-48,y-103,96,24,'#fbe9bd');txt(label,x,y-86,15);
+}
+function scene(){
+if(room=='loja'){
+box(0,0,600,600,'#a8693a');for(let y=0;y<280;y+=40)box(0,y,600,3,'#8a5128');
+box(0,280,600,320,'#d7a366');
+for(let i=0;i<4;i++){const x=90+i*140;box(x-50,170,100,10,'#5c3418');monkeyHat(x,165,Object.keys(HATS)[i+1])}
+txt('Cabana dos Chapéus',300,60,30,'#fff3cf');return}
+box(0,0,600,270,room=='mata'?'#245c4a':'#8fdcf0');
+if(room=='praia'){oval(500,70,38,38,'#ffd23f');box(0,200,600,110,'#1d98b5');for(let i=0;i<7;i++)limb(i*95+Math.sin(now/600)*14,305,i*95+45,285,i*95+90,305,'#fff',6);box(0,305,600,295,'#f2d398');palm(70,370);
+tri([[440,330],[510,280],[585,330]],'#ff7a45');box(508,280,5,90,'#5c3418')}
+else{for(let i=0;i<8;i++)oval(i*90,260,70,room=='mata'?120:55,i%2?'#2f8a46':'#3f9e4d');box(0,265,600,335,room=='mata'?'#4f7f36':'#86c65a');
+if(room=='praca'){oval(300,460,240,95,'#f2d398');hut(125,315,'Cabana','#ff7a45');hut(465,305,'Clube','#8e5bb5');palm(300,300)}
+else{palm(60,330);palm(530,345);if(!game)txt('Chuva de Bananas',300,90,32,'#ffd23f')}}
+}
+function monkeyHat(x,y,h){
+if(h=='palha'){oval(x,y,34,8,'#e5b94e');oval(x,y-6,18,11,'#f0cc6a')}
+if(h=='flor'){oval(x,y-8,15,15,'#ff6b8b');oval(x,y-8,6,6,'#ffd23f')}
+if(h=='bone'){oval(x,y-5,22,12,'#2b7de0');oval(x+18,y,18,4,'#1b5aa8')}
+if(h=='coroa')tri([[x-20,y],[x-23,y-28],[x-10,y-14],[x,y-32],[x+10,y-14],[x+23,y-28],[x+20,y]],'#ffc400');
+}
+function say(m,s){m.say=s;m.until=now+3500;if(m==p)p.sn=(p.sn||0)+1}
+function act(a){p.act=a;p.actEnd=now+2000;p.tx=p.x;p.ty=p.y;const n=NPCS.find(n=>n.room==room);p.an=(p.an||0)+1;if(n&&a!='eat'){n.act=a;n.actEnd=now+2000}}
+function btn(parent,label,fn,on){const b=document.createElement('button');b.textContent=label;if(on)b.className='on';b.onclick=fn;parent.append(b)}
+function ui(){
+$('money').textContent=`🍌 ${me.bananas}`;
+const r=$('rooms'),x=$('extra');r.innerHTML=x.innerHTML='';
+for(const k in ROOMS)btn(r,ROOMS[k],()=>{room=k;game=null;p.x=p.tx=300;p.y=p.ty=450;p.until=0;ui()},k==room);
+const row=()=>{const d=document.createElement('div');d.className='row';x.append(d);return d};
+if(room=='mata')btn(row(),game?'Recomeçar':'Jogar Chuva de Bananas',()=>{game={t:30,lives:3,score:0,items:[],next:0,x:300};ui()},true);
+if(room=='loja'){
+const h=row(),c=row(),n=row();
+for(const k in HATS){const[label,price]=HATS[k],has=me.owned.includes(k);
+btn(h,has?label:`${label} 🍌${price}`,()=>{if(!has){if(me.bananas<price){say(p,'Faltam bananas!');return}me.bananas-=price;me.owned.push(k)}me.hat=k;save();ui()},me.hat==k)}
+FURS.forEach(f=>{btn(c,'',()=>{me.fur=f;save();ui()});const b=c.lastChild;b.style.cssText=`background:${f};width:44px;height:40px;${me.fur==f?'border:4px solid var(--sun)':''}`;b.ariaLabel='Cor do pelo '+f});
+const i=document.createElement('input');i.value=me.name;i.maxLength=12;i.ariaLabel='Seu nome';i.onchange=()=>{me.name=i.value.trim()||'Você';save()};n.append('Seu nome:',i)}
+if(net)online();
+}
+[['Acenar 👋','wave'],['Dançar 🎵','dance'],['Comer 🍌','eat']].forEach(([l,a])=>btn($('emotes'),l,()=>act(a)));
+function send(){const s=$('msg').value.trim();if(!s)return;say(p,s);$('msg').value='';const n=NPCS.find(n=>n.room==room);if(n&&!here().length)setTimeout(()=>say(n,/oi|olá/i.test(s)?`Oi, ${me.name}!`:n.lines[Math.random()*n.lines.length|0]),900)}
+$('send').onclick=send;$('msg').onkeydown=e=>{if(e.key=='Enter')send()};
+function point(e){const r=C.getBoundingClientRect();return[(e.clientX-r.left)*600/r.width,(e.clientY-r.top)*600/r.height]}
+C.onpointerdown=e=>{const[x,y]=point(e);if(game){game.x=x;return}
+const n=!here().length&&NPCS.find(n=>n.room==room&&Math.abs(x-n.x)<40&&y<n.y+10&&y>n.y-115);
+if(n){say(n,n.lines[Math.random()*n.lines.length|0]);return}
+p.tx=Math.max(35,Math.min(565,x));p.ty=Math.max(330,Math.min(565,y))};
+C.onpointermove=e=>{if(game)game.x=point(e)[0]};
+addEventListener('keydown',e=>{if(e.target.tagName!='INPUT'&&e.key.startsWith('Arrow')){keys[e.key]=1;e.preventDefault()}});
+addEventListener('keyup',e=>delete keys[e.key]);
+
+function play(dt){
+const q=game;q.t-=dt;q.next-=dt;
+q.x+=((keys.ArrowRight?1:0)-(keys.ArrowLeft?1:0))*420*dt;q.x=Math.max(35,Math.min(565,q.x));
+if(q.next<0){q.next=.35+q.t/90;const r=Math.random();q.items.push({x:30+Math.random()*540,y:-20,v:170+Math.random()*90+(30-q.t)*5,k:r<.22?'coco':r<.3?'ouro':'banana'})}
+q.items=q.items.filter(i=>{i.y+=i.v*dt;
+if(Math.abs(i.x-q.x)<42&&i.y>445&&i.y<530){if(i.k=='coco')q.lives--;else q.score+=i.k=='ouro'?5:1;return false}
+return i.y<600});
+if(q.t<=0||q.lives<=0){me.bananas+=q.score;save();game=null;say(p,`Peguei ${q.score} bananas!`);p.x=p.tx=300;ui()}
+}
+function frame(t){
+const dt=Math.min((t-last)/1000,.05);now=t;last=t;
+sync();
+if(game)play(dt);
+scene();
+if(game){
+monkey({x:game.x,y:550,actEnd:0},me);
+for(const i of game.items){if(i.k=='coco'){oval(i.x,i.y,17,17,'#5c3418');oval(i.x-5,i.y-4,3,3,'#2a160a')}else{if(i.k=='ouro')oval(i.x,i.y,23,23,'#fff8');limb(i.x-13,i.y-12,i.x-8,i.y+14,i.x+15,i.y+8,i.k=='ouro'?'#ff9d00':'#ffd23f',11)}}
+txt(`Bananas ${game.score}    Vidas ${'❤'.repeat(game.lives)}    ${Math.ceil(game.t)}s`,300,35,20,'#fff');
+}else{
+let dx=p.tx-p.x,dy=p.ty-p.y;
+const kx=(keys.ArrowRight?1:0)-(keys.ArrowLeft?1:0),ky=(keys.ArrowDown?1:0)-(keys.ArrowUp?1:0);
+if(kx||ky){p.tx=Math.max(35,Math.min(565,p.x+kx*20));p.ty=Math.max(330,Math.min(565,p.y+ky*20));dx=p.tx-p.x;dy=p.ty-p.y}
+const d=Math.hypot(dx,dy),step=Math.min(d,190*dt);
+if(d>1){p.x+=dx/d*step;p.y+=dy/d*step}
+const reais=here(),bots=reais.length?[]:NPCS.filter(n=>n.room==room);
+for(const o of reais){const ox=o.tx-o.x,oy=o.ty-o.y,l=Math.hypot(ox,oy),v=Math.min(l,190*dt);o.walk=l>1;if(o.walk){o.x+=ox/l*v;o.y+=oy/l*v}}
+for(const n of bots){
+if(Math.random()<dt/5){n.tx=80+Math.random()*440;n.ty=340+Math.random()*200}
+n.walk=n.tx!=null&&Math.hypot(n.tx-n.x,n.ty-n.y)>2&&n.actEnd<now;
+if(n.walk){const l=Math.hypot(n.tx-n.x,n.ty-n.y);n.x+=(n.tx-n.x)/l*60*dt;n.y+=(n.ty-n.y)/l*60*dt}
+if(Math.random()<dt/12)say(n,n.lines[Math.random()*n.lines.length|0])}
+const all=[...bots.concat(reais).map(n=>[n,n,n.walk]),[p,me,d>1]].sort((a,b)=>a[0].y-b[0].y);
+all.forEach(a=>monkey(...a));all.forEach(a=>bubble(a[0]));
+}
+requestAnimationFrame(frame);
+}
+function online(){
+const n=others.size;
+$('online').textContent=n?`🟢 Sala ${sala}: ${n+1} na ilha`:`🟡 Sala ${sala}: mande o código ou o link para um amigo`;
+Object.keys(ROOMS).forEach((k,i)=>{const c=[...others.values()].filter(o=>o.room==k).length;$('rooms').children[i].textContent=ROOMS[k]+(c?` (${c})`:'')});
+}
+function sync(){
+if(!net||now-sentAt<100)return;
+const d={n:me.name,f:me.fur,h:me.hat,r:room,x:Math.round(p.tx),y:Math.round(p.ty),s:p.say,sn:p.sn||0,a:p.act,an:p.an||0},j=JSON.stringify(d);
+if(j!=sent){sent=j;sentAt=now;net.presence(d).catch(()=>{sent=''})}
+}
+const lim=(v,a,b)=>Math.max(a,Math.min(b,+v||a));
+function receive({peers}){
+const next=new Map();
+for(const q of peers){
+const d=q.presence;
+if(q.sameTab||q.kind!='viewer'||!Object.hasOwn(ROOMS,d.r))continue;
+const x=lim(d.x,35,565),y=lim(d.y,330,565);
+const o=others.get(q.peer)||{x,y,sn:d.sn,an:d.an,real:true,until:0,actEnd:0};
+if(o.room!=d.r){o.x=x;o.y=y;o.until=0}
+Object.assign(o,{room:d.r,tx:x,ty:y,name:String(d.n||'Macaco').slice(0,12),fur:FURS.includes(d.f)?d.f:FURS[0],hat:Object.hasOwn(HATS,d.h)?d.h:''});
+if(d.sn!==o.sn){o.sn=d.sn;say(o,String(d.s||'').slice(0,60))}
+if(d.an!==o.an){o.an=d.an;o.act=['wave','dance','eat'].includes(d.a)?d.a:'';o.actEnd=now+2000}
+next.set(q.peer,o);
+}
+others=next;online();
+}
+let peer=null,conns=[],states=new Map(),mine=null,sala='';
+const refresh=()=>receive({peers:[...states].map(([peer,presence])=>({peer,presence,kind:'viewer'}))});
+const post=(c,m)=>{if(c.open)c.send(m)};
+function quit(msg){
+const old=peer;peer=null;if(old)old.destroy();
+conns=[];states.clear();others.clear();net=null;mine=null;sala='';
+$('lobby').hidden=false;$('exit').hidden=true;
+$('online').textContent=msg||'Crie uma sala ou digite o código de um amigo.';
+ui();
+}
+function start(host,c){
+quit();
+if(!window.Peer)return quit('Não foi possível carregar o multiplayer.');
+sala=c;$('lobby').hidden=true;$('exit').hidden=false;$('online').textContent='Conectando…';
+const me0=peer=host?new Peer('ilhabanana-'+c):new Peer();
+const ready=()=>{sent='';location.hash=c;
+net={presence(d){mine=d;conns.forEach(o=>post(o,host?{id:'host',d}:{d}));return Promise.resolve()}};online()};
+me0.on('error',e=>{if(peer==me0)quit(e.type=='peer-unavailable'?'Sala não encontrada.':e.type=='unavailable-id'?'Código ocupado. Crie outra sala.':'Falha na conexão. Tente de novo.')});
+me0.on('open',()=>{
+if(host)return ready();
+const h=me0.connect('ilhabanana-'+c,{reliable:true});conns=[h];
+h.on('open',ready);
+h.on('data',m=>{if(!m||!m.id)return;if(m.left)states.delete(m.id);else if(m.d)states.set(m.id,m.d);refresh()});
+h.on('close',()=>{if(peer==me0)quit('A sala fechou.')});
+});
+if(host)me0.on('connection',k=>{
+k.on('open',()=>{
+if(conns.length>=11)return k.close();
+conns.push(k);
+if(mine)post(k,{id:'host',d:mine});
+states.forEach((d,id)=>post(k,{id,d}));
+});
+k.on('data',m=>{if(!m||!m.d||!conns.includes(k))return;states.set(k.peer,m.d);conns.forEach(o=>{if(o!=k)post(o,{id:k.peer,d:m.d})});refresh()});
+k.on('close',()=>{if(peer!=me0)return;conns=conns.filter(o=>o!=k);states.delete(k.peer);conns.forEach(o=>post(o,{id:k.peer,left:true}));refresh()});
+});
+}
+const abc='ABCDEFGHJKLMNPQRSTUVWXYZ23456789',valid=/^[A-Z2-9]{5}$/;
+$('create').onclick=()=>start(true,Array.from({length:5},()=>abc[Math.random()*abc.length|0]).join(''));
+$('join').onclick=()=>{const c=$('code').value.trim().toUpperCase();if(valid.test(c))start(false,c);else $('online').textContent='O código tem 5 letras ou números.'};
+$('exit').onclick=()=>{location.hash='';quit()};
+addEventListener('pagehide',()=>peer&&peer.destroy());
+const invite=location.hash.slice(1).toUpperCase();
+if(valid.test(invite))start(false,invite);else quit();
+ui();requestAnimationFrame(t=>{last=t;frame(t)});
+</script>
+</body>
+</html>
